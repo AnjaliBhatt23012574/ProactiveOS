@@ -1,0 +1,5 @@
+venv/
+*.db
+ProactiveOS/models/
+__pycache__/
+*.pyc
