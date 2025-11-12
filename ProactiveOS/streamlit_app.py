@@ -1,4 +1,3 @@
-# streamlit_app.py
 """
 Streamlit dashboard for ProactiveOS
 
@@ -51,15 +50,12 @@ def compute_anomaly_scores(df):
         return None
     X = df[['cpu_percent','mem_percent']].values
     scores = iso.decision_function(X)  # higher = more normal
-    # map to simple severity
-    # low score => anomaly
     out = pd.Series(scores, index=df.index)
     return out
 
 def predict_next(df):
     if predictor is None:
         return None
-    # build lag features consistent with training: lags 1..6
     recent = df.set_index(pd.to_datetime(df['ts'], unit='s')).sort_index()
     feat = recent[['cpu_percent','mem_percent']].copy()
     for lag in [1,2,3,4,5,6]:
@@ -70,12 +66,13 @@ def predict_next(df):
         return None
     last = feat.iloc[-1:].drop(columns=['cpu_percent','mem_percent']).values
     pred = predictor.predict(last)
-    # predictor returns array with two outputs (cpu_next, mem_next)
-    cpu_pred, mem_pred = float(pred[0][0]) if isinstance(pred[0], (list,tuple,np.ndarray)) else float(pred[0]), float(pred[0][1]) if isinstance(pred[0], (list,tuple,np.ndarray)) else None
-    # robustly handle scikit-learn shapes: if multioutput, pred shape (1,2)
-    if hasattr(pred, "shape") and pred.shape[1]==2:
+    cpu_pred, mem_pred = None, None
+    if hasattr(pred, "shape") and len(pred.shape) == 2 and pred.shape[1] == 2:
         cpu_pred = float(pred[0,0])
         mem_pred = float(pred[0,1])
+    else:
+        # fallback for single-output
+        cpu_pred = float(pred[0])
     return {"cpu_next": cpu_pred, "mem_next": mem_pred}
 
 def show_timeseries(df):
@@ -100,60 +97,103 @@ def show_anomalies(df):
     scores = compute_anomaly_scores(df)
     df2 = df.copy()
     df2['score'] = scores
-    # Lower score indicates anomaly
-    thr = st.slider("Anomaly score threshold (lower = more anomalous)", min_value=float(df2['score'].min()), max_value=float(df2['score'].max()), value=float(df2['score'].quantile(0.05)))
+    thr = st.slider("Anomaly score threshold (lower = more anomalous)",
+                    min_value=float(df2['score'].min()),
+                    max_value=float(df2['score'].max()),
+                    value=float(df2['score'].quantile(0.05)))
     anomalies = df2[df2['score'] <= thr]
     st.write(f"Found {len(anomalies)} anomalous system samples (threshold = {thr:.4f})")
     st.dataframe(anomalies[['dt','cpu_percent','mem_percent','score']].sort_values('dt', ascending=False).head(50))
 
+# ✅ Fixed and Improved Remediation Section
+import psutil
+import streamlit as st
+
 def remediation_controls(proc_df):
-    st.subheader("Remediation (Careful!)")
-    global DRY_RUN
-    DRY_RUN = st.checkbox("Dry run mode (no destructive actions)", value=True)
+    st.header("Remediation (Careful!)")
 
-    # Filter out invalid PIDs (<= 0) to avoid Streamlit errors
-    proc_df = proc_df[proc_df['pid'] >= 1]
+    dry_run = st.checkbox("Dry run mode (no destructive actions)", value=True)
 
-    cols = st.columns([2, 1, 1, 1, 1])
+    pid_to_name = dict(zip(proc_df["pid"], proc_df["name"]))
+    name_to_pid = dict(zip(proc_df["name"], proc_df["pid"]))
 
-    with cols[0]:
-        pid = st.number_input(
+    # Initialize session state
+    if "selected_pid" not in st.session_state:
+        st.session_state.selected_pid = list(pid_to_name.keys())[0] if len(pid_to_name) else None
+    if "selected_name" not in st.session_state:
+        st.session_state.selected_name = pid_to_name.get(st.session_state.selected_pid, None)
+
+    # --- Handle PID selection ---
+    try:
+        selected_pid = st.number_input(
             "PID",
-            min_value=1,
-            value=int(proc_df['pid'].iloc[0]) if not proc_df.empty else 1
+            min_value=0,
+            value=int(st.session_state.selected_pid) if st.session_state.selected_pid else 0,
+            step=1,
+            key="pid_input",
         )
-        name = st.text_input(
-            "Process name",
-            value=proc_df['name'].iloc[0] if not proc_df.empty else ""
-        )
+    except Exception:
+        selected_pid = 0
 
-    with cols[1]:
+    # Auto-sync name when PID changes
+    if selected_pid in pid_to_name:
+        st.session_state.selected_pid = selected_pid
+        st.session_state.selected_name = pid_to_name[selected_pid]
+    else:
+        # If PID no longer exists, reset to first available
+        if pid_to_name:
+            st.session_state.selected_pid = list(pid_to_name.keys())[0]
+            st.session_state.selected_name = pid_to_name[st.session_state.selected_pid]
+        else:
+            st.session_state.selected_pid = None
+            st.session_state.selected_name = None
+
+    # --- Handle Name selection ---
+    try:
+        selected_name = st.selectbox(
+            "Process Name",
+            options=list(name_to_pid.keys()),
+            index=list(name_to_pid.keys()).index(st.session_state.selected_name)
+            if st.session_state.selected_name in name_to_pid
+            else 0,
+            key="name_select",
+        )
+    except Exception:
+        selected_name = None
+
+    # Auto-sync PID when Name changes
+    if selected_name in name_to_pid:
+        st.session_state.selected_name = selected_name
+        st.session_state.selected_pid = name_to_pid[selected_name]
+    else:
+        # Reset gracefully if name is gone
+        if name_to_pid:
+            st.session_state.selected_name = list(name_to_pid.keys())[0]
+            st.session_state.selected_pid = name_to_pid[st.session_state.selected_name]
+        else:
+            st.session_state.selected_name = None
+            st.session_state.selected_pid = None
+
+    st.write(f"**Selected PID:** {st.session_state.selected_pid}")
+    st.write(f"**Selected Name:** {st.session_state.selected_name}")
+
+    # --- Remediation actions ---
+    from utils import safe_kill, safe_suspend, safe_resume, safe_set_nice
+
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
         if st.button("Suspend"):
-            res = safe_suspend(pid, dry_run=DRY_RUN)
-            st.write(res)
-
-    with cols[2]:
+            st.write(safe_suspend(st.session_state.selected_pid, dry_run))
+    with col2:
         if st.button("Resume"):
-            res = safe_resume(pid, dry_run=DRY_RUN)
-            st.write(res)
-
-    with cols[3]:
-        nice_val = st.slider(
-            "nice value (-20 to 19)",
-            min_value=-20,
-            max_value=19,
-            value=10
-        )
+            st.write(safe_resume(st.session_state.selected_pid, dry_run))
+    with col3:
+        nice_val = st.slider("nice value (-20 to 19)", -20, 19, 10)
         if st.button("Set nice"):
-            res = safe_set_nice(pid, nice_val, dry_run=DRY_RUN)
-            st.write(res)
-
-    with cols[4]:
+            st.write(safe_set_nice(st.session_state.selected_pid, nice_val, dry_run))
+    with col4:
         if st.button("Kill"):
-            st.warning("Killing a process is destructive. Confirm.")
-            res = safe_kill(pid, dry_run=DRY_RUN)
-            st.write(res)
-
+            st.write(safe_kill(st.session_state.selected_pid, dry_run))
 
 def main():
     st.title("ProactiveOS — Resource Management & Anomaly Detection")
@@ -163,7 +203,7 @@ def main():
     with right:
         st.write("## Controls")
         if st.button("Reload Models"):
-            st.experimental_rerun()
+            st.rerun()  # ✅ fixed deprecated call
         st.write(f"Models directory: `{MODEL_DIR}`")
         st.write("Tip: Run `python train_model.py` after collecting historical data with `monitor.py`.")
 
@@ -176,7 +216,8 @@ def main():
         preds = predict_next(df)
         if preds:
             st.metric("Predicted CPU % (next)", f"{preds['cpu_next']:.2f}")
-            st.metric("Predicted MEM % (next)", f"{preds['mem_next']:.2f}")
+            if preds['mem_next'] is not None:
+                st.metric("Predicted MEM % (next)", f"{preds['mem_next']:.2f}")
         else:
             st.info("Predictor not available or insufficient data.")
 
